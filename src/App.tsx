@@ -7,6 +7,11 @@ import {
   applyPitchShift,
   trimBuffer,
   findAutoTrimPoints,
+  calculateRMS,
+  normalizeBufferRMS,
+  getLoudnessCompensationDb,
+  applyGainDb,
+  reduceNoise,
 } from './pitchUtils';
 import Knob from './components/Knob';
 import PianoKeyboard from './components/PianoKeyboard';
@@ -50,6 +55,8 @@ export default function App() {
     C3: null, C4: null, C5: null,
   });
   const [autoTune, setAutoTune] = useState(true);
+  const [noiseReduce, setNoiseReduce] = useState(true);
+  const [noiseStrength, setNoiseStrength] = useState(3.0);
   const [manualCents, setManualCents] = useState<Record<NoteKey, number>>({ C3: 0, C4: 0, C5: 0 });
   const [instrumentReady, setInstrumentReady] = useState(false);
   const [gain, setGain] = useState(0.8);
@@ -369,8 +376,12 @@ export default function App() {
     const processedSamples: Record<string, AudioBuffer> = {};
 
     for (const note of NOTES) {
-      const raw = rawSamples[note];
+      let raw = rawSamples[note];
       if (!raw) return;
+
+      if (noiseReduce) {
+        raw = reduceNoise(raw, trimStarts[note], noiseStrength);
+      }
 
       let buf = trimBuffer(raw, trimStarts[note], trimEnds[note]);
 
@@ -385,10 +396,25 @@ export default function App() {
       processedSamples[note] = buf;
     }
 
+    // Volume equalization: RMS-normalize all samples to the same energy
+    const rmsValues = NOTES.map((n) => calculateRMS(processedSamples[n]));
+    const avgRMS = rmsValues.reduce((a, b) => a + b, 0) / rmsValues.length;
+    if (avgRMS > 1e-6) {
+      for (const note of NOTES) {
+        normalizeBufferRMS(processedSamples[note], avgRMS);
+      }
+    }
+
+    // Equal-loudness compensation (Fletcher-Munson): boost lows, cut highs
+    for (const note of NOTES) {
+      const db = getLoudnessCompensationDb(note);
+      applyGainDb(processedSamples[note], db);
+    }
+
     engine.createInstrument(processedSamples);
     engine.stopMicrophone();
     setInstrumentReady(true);
-  }, [rawSamples, trimStarts, trimEnds, autoTune, detectedPitches, manualCents]);
+  }, [rawSamples, trimStarts, trimEnds, autoTune, detectedPitches, manualCents, noiseReduce, noiseStrength]);
 
   const allSamplesRecorded = NOTES.every((n) => rawSamples[n] !== null);
 
@@ -594,6 +620,29 @@ export default function App() {
               <span className="toggle-text">{autoTune ? 'AUTO' : 'MAN'}</span>
             </button>
           </div>
+          <div className="tuning-toggle-row">
+            <span className="tuning-label">NOISE REDUCE</span>
+            <button
+              className={`toggle-btn ${noiseReduce ? 'toggle-on' : 'toggle-off'}`}
+              onClick={() => setNoiseReduce(!noiseReduce)}
+            >
+              <span className="toggle-thumb" />
+              <span className="toggle-text">{noiseReduce ? 'ON' : 'OFF'}</span>
+            </button>
+          </div>
+          {noiseReduce && (
+            <div className="slider-group">
+              <label className="slider-label">
+                NR STRENGTH <span className="slider-value">{noiseStrength.toFixed(1)}x</span>
+              </label>
+              <input
+                type="range" min={0.5} max={8} step={0.5}
+                value={noiseStrength}
+                onChange={(e) => setNoiseStrength(Number(e.target.value))}
+                className="styled-range"
+              />
+            </div>
+          )}
           {!autoTune && (
             <div className="slider-group">
               <label className="slider-label">
